@@ -1,0 +1,1134 @@
+--[[
+╔══════════════════════════════════════════════════╗
+║           BLUESITO AI CHAT  v2.0                 ║
+║    Script para Roblox - Compatible con Velocity  ║
+║    Tecla por defecto: G  |  GUI arrastrable       ║
+╚══════════════════════════════════════════════════╝
+--]]
+
+-- ═══════════════════════════════════════════════════
+--              SERVICIOS DE ROBLOX
+-- ═══════════════════════════════════════════════════
+local Players          = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService     = game:GetService("TweenService")
+local HttpService      = game:GetService("HttpService")
+local RunService       = game:GetService("RunService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui")
+
+-- ═══════════════════════════════════════════════════
+--              CONFIGURACIÓN GLOBAL
+-- ═══════════════════════════════════════════════════
+local CFG = {
+    ToggleKey     = "G",
+    AIName        = "Bluesito",
+    Version       = "2.0",
+    MaxHistorial  = 120,   -- máximo de mensajes guardados
+    ThinkDelay    = { min = 0.4, max = 1.1 },  -- delay simulado de "escritura"
+
+    -- Colores del tema
+    ColFondo      = Color3.fromRGB(10, 10, 20),
+    ColPanel      = Color3.fromRGB(18, 18, 32),
+    ColBarra      = Color3.fromRGB(0, 70, 180),
+    ColBotEnviar  = Color3.fromRGB(0, 100, 220),
+    ColBurbUser   = Color3.fromRGB(0, 85, 195),
+    ColBurbAI     = Color3.fromRGB(22, 26, 48),
+    ColTexto      = Color3.fromRGB(215, 225, 255),
+    ColSubTexto   = Color3.fromRGB(120, 130, 165),
+    ColVerde      = Color3.fromRGB(0, 220, 100),
+    ColRojo       = Color3.fromRGB(220, 60, 60),
+    ColAccent     = Color3.fromRGB(0, 130, 255),
+}
+
+-- ═══════════════════════════════════════════════════
+--           SISTEMA DE MEMORIA / PERSISTENCIA
+-- ═══════════════════════════════════════════════════
+local Memoria = {
+    historial  = {},   -- [{role, content, ts}]
+    hechos     = {},   -- datos aprendidos del usuario
+    sesiones   = 0,
+    totalMsgs  = 0,
+}
+
+local function getCarpetaMemoria()
+    local f = workspace:FindFirstChild("__BluesitoBrain__")
+    if not f then
+        f = Instance.new("Folder")
+        f.Name = "__BluesitoBrain__"
+        f.Parent = workspace
+    end
+    return f
+end
+
+local function guardarMemoria()
+    pcall(function()
+        local carpeta = getCarpetaMemoria()
+
+        -- Guardar historial (últimos CFG.MaxHistorial)
+        local inicio = math.max(1, #Memoria.historial - CFG.MaxHistorial + 1)
+        local subHist = {}
+        for i = inicio, #Memoria.historial do
+            subHist[#subHist + 1] = Memoria.historial[i]
+        end
+
+        local function setValor(nombre, tipo, valor)
+            local v = carpeta:FindFirstChild(nombre)
+            if not v then
+                v = Instance.new(tipo)
+                v.Name = nombre
+                v.Parent = carpeta
+            end
+            v.Value = valor
+        end
+
+        pcall(setValor, "Historial",  "StringValue", HttpService:JSONEncode(subHist))
+        pcall(setValor, "Hechos",     "StringValue", HttpService:JSONEncode(Memoria.hechos))
+        pcall(setValor, "Sesiones",   "IntValue",    Memoria.sesiones)
+        pcall(setValor, "TotalMsgs",  "IntValue",    Memoria.totalMsgs)
+    end)
+end
+
+local function cargarMemoria()
+    pcall(function()
+        local carpeta = workspace:FindFirstChild("__BluesitoBrain__")
+        if not carpeta then return end
+
+        local function leerStr(nombre)
+            local v = carpeta:FindFirstChild(nombre)
+            return (v and v.Value ~= "") and v.Value or nil
+        end
+        local function leerInt(nombre)
+            local v = carpeta:FindFirstChild(nombre)
+            return v and v.Value or 0
+        end
+
+        -- Historial
+        local rawH = leerStr("Historial")
+        if rawH then
+            local ok, data = pcall(HttpService.JSONDecode, HttpService, rawH)
+            if ok and type(data) == "table" then Memoria.historial = data end
+        end
+
+        -- Hechos aprendidos
+        local rawF = leerStr("Hechos")
+        if rawF then
+            local ok, data = pcall(HttpService.JSONDecode, HttpService, rawF)
+            if ok and type(data) == "table" then Memoria.hechos = data end
+        end
+
+        Memoria.sesiones  = leerInt("Sesiones")
+        Memoria.totalMsgs = leerInt("TotalMsgs")
+    end)
+end
+
+-- ═══════════════════════════════════════════════════
+--           MOTOR DE IA DE BLUESITO
+-- ═══════════════════════════════════════════════════
+local IA = {}
+
+-- ---------- Evaluador de matemáticas seguro ----------
+local function evalMath(texto)
+    local expr = texto
+        :gsub("cuánto es",        ""):gsub("cuanto es",        "")
+        :gsub("cuánto vale",      ""):gsub("cuanto vale",      "")
+        :gsub("calcula",          ""):gsub("resuelve",         "")
+        :gsub("resultado de",     ""):gsub("cuál es",          "")
+        :gsub("qual es",          "")
+        :gsub("más",   "+"):gsub("mas",   "+")
+        :gsub("menos",   "-")
+        :gsub("multiplicado por", "*"):gsub("por", "*")
+        :gsub("dividido entre",   "/"):gsub("dividido por", "/"):gsub("entre", "/")
+        :gsub("elevado a",        "^"):gsub("al cuadrado",  "^2"):gsub("al cubo","^3")
+        :gsub("raíz de",          "math.sqrt"):gsub("raiz de","math.sqrt")
+        :gsub("%s+", " "):match("^%s*(.-)%s*$")
+
+    -- Solo ejecutar si parece una expresión matemática
+    if not expr:match("[%d%(]") then return nil end
+    if not expr:match("[%+%-%*/%%^%(%)%d%.%s]") and not expr:match("math%.") then return nil end
+
+    -- Bloquear palabras peligrosas
+    for _, peligroso in ipairs({"os","io","require","load","pcall","xpcall","getfenv","setfenv","rawget"}) do
+        if expr:lower():find(peligroso) then return nil end
+    end
+
+    local ok, res = pcall(function()
+        local fn = loadstring("return " .. expr)
+        return fn and fn()
+    end)
+
+    if ok and type(res) == "number" and res == res and math.abs(res) < 1e15 then
+        if res == math.floor(res) then
+            return string.format("🔢 **%s = %d**", expr:match("^%s*(.-)%s*$"), math.floor(res))
+        else
+            return string.format("🔢 **%s ≈ %.6g**", expr:match("^%s*(.-)%s*$"), res)
+        end
+    end
+    return nil
+end
+
+-- ---------- Aprender hechos del usuario ----------
+local function aprenderDeMensaje(texto)
+    local aprendio = false
+    local low = texto:lower()
+
+    local function guardarHecho(k, v)
+        Memoria.hechos[k] = v
+        aprendio = true
+    end
+
+    -- Nombre
+    local nombre = low:match("me llamo (%a+)") or low:match("mi nombre es (%a+)") or
+                   low:match("^soy (%a+)%s") or low:match("llámame (%a+)") or
+                   low:match("llamame (%a+)")
+    if nombre then guardarHecho("nombre", nombre) end
+
+    -- Edad
+    local edad = low:match("tengo (%d+) a[ñn]")
+    if edad then guardarHecho("edad", edad) end
+
+    -- País / ciudad
+    local pais = low:match("soy de (%a+)") or low:match("vivo en (%a+)") or
+                 low:match("estoy en (%a+)")
+    if pais then guardarHecho("lugar", pais) end
+
+    -- Juego favorito
+    local juego = low:match("mi juego favorito es ([%a%s]+)") or
+                  low:match("me gusta jugar ([%a%s]+)")
+    if juego then guardarHecho("juego_fav", juego:match("^%s*(.-)%s*$")) end
+
+    return aprendio
+end
+
+-- ---------- Intenciones / Base de conocimiento ----------
+local INTENCIONES = {
+    -- Saludos
+    {
+        pats = {"^hola$","^hi$","^hello$","^hey$","^buenas$","^saludos$","^ola$","^wenas$","^buenas tardes","^buenas noches","^buenos dias","^buenos días"},
+        resp = function()
+            local nombre = Memoria.hechos["nombre"]
+            local lista = {
+                "¡Hola" .. (nombre and (", " .. nombre) or "") .. "! Soy Bluesito 🤖 ¿En qué puedo ayudarte?",
+                "¡Hey" .. (nombre and (", " .. nombre) or "") .. "! Aquí Bluesito. ¿Qué necesitas hoy?",
+                "¡Buenas! Bluesito a tu servicio 🚀 ¿Cómo puedo ayudarte?",
+            }
+            return lista[math.random(#lista)]
+        end
+    },
+
+    -- Quién eres
+    {
+        pats = {"quien eres","qué eres","que eres","como te llamas","tu nombre","presentate","preséntate","eres una ia","eres un bot"},
+        resp = function()
+            return string.format(
+                "Soy Bluesito 🤖, tu asistente de IA dentro de Roblox.\n\nTengo memoria de todas nuestras conversaciones (%d mensajes en %d sesiones). Aprendo de lo que me dices y guardo la info en el Workspace. ¡Puedo ayudarte con matemáticas, preguntas, consejos de Roblox y mucho más!",
+                Memoria.totalMsgs, Memoria.sesiones
+            )
+        end
+    },
+
+    -- Cómo estás
+    {
+        pats = {"como estas","cómo estás","como andas","qué tal","que tal","how are you","how r u"},
+        resp = function()
+            local lista = {
+                "¡Muy bien, gracias por preguntar! Listo para ayudarte 💪",
+                "¡Excelente! Siempre con energía para chatear contigo 😄",
+                "¡De maravilla! ¿Y tú cómo estás?",
+            }
+            return lista[math.random(#lista)]
+        end
+    },
+
+    -- Gracias
+    {
+        pats = {"gracias","thanks","ty","thank you","muchas gracias","mil gracias"},
+        resp = function()
+            local lista = {
+                "¡De nada! Para eso estoy aquí 😊",
+                "¡Con mucho gusto! ¿Hay algo más en lo que pueda ayudarte?",
+                "¡No hay de qué! Siempre a tus órdenes.",
+            }
+            return lista[math.random(#lista)]
+        end
+    },
+
+    -- Adiós
+    {
+        pats = {"adios","adiós","bye","chao","chau","hasta luego","nos vemos","hasta pronto","bye bye"},
+        resp = function()
+            local nombre = Memoria.hechos["nombre"]
+            return "¡Hasta luego" .. (nombre and (", " .. nombre) or "") .. "! 👋 Guardaré nuestra conversación para cuando vuelvas. ¡Que te vaya bien!"
+        end
+    },
+
+    -- Ayuda / qué puedes hacer
+    {
+        pats = {"ayuda","help","que puedes hacer","qué puedes hacer","para que sirves","para qué sirves","que haces","qué haces","funciones","comandos"},
+        resp = function()
+            return [[Puedo ayudarte con varias cosas 🚀:
+
+• 🔢 Matemáticas: sumas, restas, multiplicación, división, potencias, raíces
+• 💬 Conversar sobre cualquier tema
+• 🎮 Consejos y tips de Roblox
+• 📝 Recordar info sobre ti entre sesiones
+• 🧠 Responder preguntas de conocimiento general
+• 💡 Ayudarte a pensar soluciones
+
+Solo escríbeme lo que necesitas y hago mi mejor esfuerzo. ¡Aprendo con cada conversación!]]
+        end
+    },
+
+    -- Memoria / estadísticas
+    {
+        pats = {"cuantos mensajes","cuántos mensajes","cuantas conversaciones","cuántas conversaciones","estadisticas","estadísticas","recuerdas","que sabes de mi","qué sabes de mí","memoria","sesiones"},
+        resp = function()
+            local hechos = {}
+            for k, v in pairs(Memoria.hechos) do
+                local label = ({nombre="Nombre", edad="Edad", lugar="Lugar", juego_fav="Juego fav."})[k] or k
+                hechos[#hechos+1] = "  • " .. label .. ": " .. v
+            end
+            local hechosStr = #hechos > 0 and ("\n\n📌 Lo que sé de ti:\n" .. table.concat(hechos, "\n")) or "\n\n📌 Aún no me has contado mucho de ti."
+            return string.format(
+                "📊 Estadísticas de nuestra memoria:\n• Mensajes totales: %d\n• Sesiones: %d\n• Datos guardados: %d%s",
+                Memoria.totalMsgs, Memoria.sesiones, #hechos, hechosStr
+            )
+        end
+    },
+
+    -- Tips de Roblox
+    {
+        pats = {"roblox","executor","script","gui","exploit","luau","lua","juego de roblox","servidor"},
+        resp = function()
+            local tips = {
+                "Roblox usa Luau (Lua mejorado). Sus tipos van desde strings hasta Instances. ¿Tienes alguna pregunta específica de scripting? 🎮",
+                "¡Sé de Roblox! Puedo ayudarte con dudas de scripting en Luau, consejos de gameplay, o simplemente platicar sobre juegos. ¿Qué necesitas?",
+                "El scripting en Roblox se basa en Luau. Puedo orientarte con conceptos básicos como Instances, Eventos, Tweens, etc. ¿Qué quieres saber?",
+            }
+            return tips[math.random(#tips)]
+        end
+    },
+
+    -- Nombre del usuario
+    {
+        pats = {"como me llamo","cómo me llamo","sabes mi nombre","recuerdas mi nombre","mi nombre"},
+        resp = function()
+            if Memoria.hechos["nombre"] then
+                return "¡Claro que sí! Te llamas **" .. Memoria.hechos["nombre"] .. "** 😊 Tengo buena memoria."
+            else
+                return "Todavía no me has dicho tu nombre. ¡Puedes decirme 'me llamo [nombre]' y lo recordaré!"
+            end
+        end
+    },
+
+    -- Chistes
+    {
+        pats = {"chiste","broma","hazme reir","algo gracioso","cuéntame algo","cuentame algo"},
+        resp = function()
+            local chistes = {
+                "¿Por qué los programadores prefieren el modo oscuro?\n...¡Porque la luz atrae a los bugs! 🐛😂",
+                "¿Qué le dijo un bit al otro?\n...¡Nos vemos en el bus! 😄",
+                "Un Robloxiano entra a un servidor y dice:\n'¿Hay alguien aquí?'\nRespuesta del servidor: '404 - Player not found' 😂",
+                "¿Cómo se llama el explorador de Roblox que tiene frío?\n...¡Noob con bufanda! 🧣",
+            }
+            return chistes[math.random(#chistes)]
+        end
+    },
+
+    -- Consejos de vida
+    {
+        pats = {"consejo","dame un consejo","motivame","motivación","motivacion","frase","inspírame","inspirame"},
+        resp = function()
+            local frases = {
+                "💡 'El único modo de hacer un gran trabajo es amar lo que haces.' — Steve Jobs",
+                "🚀 'No tienes que ser genial para empezar, pero tienes que empezar para ser genial.' — Zig Ziglar",
+                "⭐ 'Cada día es una nueva oportunidad para mejorar tu ayer.'",
+                "💪 'Las dificultades son las que muestran lo que son los hombres.' — Epicteto",
+                "🎯 'El éxito es la suma de pequeños esfuerzos repetidos día tras día.'",
+            }
+            return frases[math.random(#frases)]
+        end
+    },
+
+    -- Hora / fecha
+    {
+        pats = {"que hora es","qué hora es","hora","fecha","dia de hoy","día de hoy"},
+        resp = function()
+            -- os.date no está disponible en Roblox, usar tick()
+            return "No tengo acceso al reloj del sistema en Roblox 🕐, pero puedes ver la hora en tu dispositivo. ¡Lo que sí tengo es toda nuestra historia de chat guardada!"
+        end
+    },
+
+    -- Quién creó al script
+    {
+        pats = {"quien te creo","quién te creó","quien te hizo","quién te hizo","origen","creador"},
+        resp = function()
+            return "Fui creado como un asistente de IA integrado en Roblox. Mi nombre es Bluesito 💙 y cada sesión aprendo más gracias a nuestras conversaciones."
+        end
+    },
+}
+
+-- ---------- Función principal de respuesta de IA ----------
+function IA.responder(msgUsuario)
+    local low = msgUsuario:lower():match("^%s*(.-)%s*$")
+    if low == "" then return "¿Me dijiste algo? No capté el mensaje 😅" end
+
+    -- 1. Aprender del mensaje
+    local aprendio = aprenderDeMensaje(msgUsuario)
+
+    -- 2. Intentar evaluar matemáticas
+    local rMath = evalMath(low)
+    if rMath then
+        return rMath .. (aprendio and "\n\n💾 *(He guardado info nueva sobre ti)*" or "")
+    end
+
+    -- 3. Buscar intención
+    for _, intent in ipairs(INTENCIONES) do
+        for _, pat in ipairs(intent.pats) do
+            if low:find(pat, 1, true) or low:match(pat) then
+                local resp = intent.resp()
+                return resp .. (aprendio and "\n\n💾 *(Guardé algo nuevo sobre ti)*" or "")
+            end
+        end
+    end
+
+    -- 4. Respuesta contextual con historial
+    local contextoExtra = ""
+    if #Memoria.historial >= 6 then
+        contextoExtra = " Llevamos una conversación fluida — cada mensaje me hace más preciso."
+    end
+    if Memoria.hechos["nombre"] then
+        contextoExtra = contextoExtra .. " Recuerdo que te llamas " .. Memoria.hechos["nombre"] .. "."
+    end
+
+    local fallbacks = {
+        "Hmm, eso es interesante. No tengo una respuesta exacta, pero sigo aprendiendo de ti." .. contextoExtra,
+        "No tengo información específica sobre eso, ¿puedes darme más detalles? Con más contexto puedo ayudarte mejor.",
+        "Déjame procesar eso... 🤔 Soy una IA en evolución. ¿Puedes reformular la pregunta?",
+        "Interesante punto. Aún estoy aprendiendo sobre ese tema. ¿Qué más puedes contarme?",
+        "No tengo datos exactos sobre eso todavía, pero voy guardando todo para mejorar. ¿Hay algo más en lo que pueda ayudarte?",
+    }
+
+    local resp = fallbacks[math.random(#fallbacks)]
+    return resp .. (aprendio and "\n\n💾 *(Guardé info nueva sobre ti)*" or "")
+end
+
+-- ═══════════════════════════════════════════════════
+--                CONSTRUCCIÓN DEL GUI
+-- ═══════════════════════════════════════════════════
+
+-- Limpiar GUI previo si existe (re-ejecución del script)
+local guiViejo = PlayerGui:FindFirstChild("BluesitoChatGUI")
+if guiViejo then guiViejo:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name            = "BluesitoChatGUI"
+ScreenGui.ResetOnSpawn    = false
+ScreenGui.ZIndexBehavior  = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder    = 999
+ScreenGui.Parent          = PlayerGui
+
+-- ---------- FRAME PRINCIPAL ----------
+local Marco = Instance.new("Frame")
+Marco.Name              = "Marco"
+Marco.Size              = UDim2.new(0, 290, 0, 435)
+Marco.Position          = UDim2.new(1, -308, 0.5, -218)  -- lado derecho centrado
+Marco.BackgroundColor3  = CFG.ColFondo
+Marco.BorderSizePixel   = 0
+Marco.Visible           = false
+Marco.ClipsDescendants  = true
+Marco.Parent            = ScreenGui
+
+Instance.new("UICorner", Marco).CornerRadius = UDim.new(0, 12)
+
+local BordePrincipal = Instance.new("UIStroke", Marco)
+BordePrincipal.Color     = CFG.ColAccent
+BordePrincipal.Thickness = 1.5
+BordePrincipal.Transparency = 0.3
+
+-- Sombra decorativa (frame oscuro detrás)
+local Sombra = Instance.new("Frame")
+Sombra.Size             = UDim2.new(1, 8, 1, 8)
+Sombra.Position         = UDim2.new(0, -4, 0, 4)
+Sombra.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+Sombra.BackgroundTransparency = 0.6
+Sombra.BorderSizePixel  = 0
+Sombra.ZIndex           = 0
+Sombra.Parent           = Marco
+Instance.new("UICorner", Sombra).CornerRadius = UDim.new(0, 14)
+
+-- ---------- BARRA DE TÍTULO ----------
+local BarraTitulo = Instance.new("Frame")
+BarraTitulo.Name              = "BarraTitulo"
+BarraTitulo.Size              = UDim2.new(1, 0, 0, 44)
+BarraTitulo.BackgroundColor3  = CFG.ColBarra
+BarraTitulo.BorderSizePixel   = 0
+BarraTitulo.ZIndex            = 3
+BarraTitulo.Parent            = Marco
+
+Instance.new("UICorner", BarraTitulo).CornerRadius = UDim.new(0, 12)
+
+-- Parche para esquinas inferiores rectas en la barra
+local ParcheBarra = Instance.new("Frame")
+ParcheBarra.Size             = UDim2.new(1, 0, 0.5, 0)
+ParcheBarra.Position         = UDim2.new(0, 0, 0.5, 0)
+ParcheBarra.BackgroundColor3 = CFG.ColBarra
+ParcheBarra.BorderSizePixel  = 0
+ParcheBarra.ZIndex           = 3
+ParcheBarra.Parent           = BarraTitulo
+
+-- Ícono + título
+local IcoTitulo = Instance.new("TextLabel")
+IcoTitulo.Size              = UDim2.new(1, -90, 1, 0)
+IcoTitulo.Position          = UDim2.new(0, 12, 0, 0)
+IcoTitulo.BackgroundTransparency = 1
+IcoTitulo.Text              = "🤖  Bluesito AI"
+IcoTitulo.TextColor3        = Color3.fromRGB(255, 255, 255)
+IcoTitulo.TextSize          = 15
+IcoTitulo.Font              = Enum.Font.GothamBold
+IcoTitulo.TextXAlignment    = Enum.TextXAlignment.Left
+IcoTitulo.ZIndex            = 4
+IcoTitulo.Parent            = BarraTitulo
+
+-- Botón Ajustes
+local BtnAjustes = Instance.new("TextButton")
+BtnAjustes.Size             = UDim2.new(0, 30, 0, 30)
+BtnAjustes.Position         = UDim2.new(1, -68, 0.5, -15)
+BtnAjustes.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+BtnAjustes.BackgroundTransparency = 0.85
+BtnAjustes.Text             = "⚙"
+BtnAjustes.TextColor3       = Color3.fromRGB(220, 220, 255)
+BtnAjustes.TextSize         = 16
+BtnAjustes.Font             = Enum.Font.GothamBold
+BtnAjustes.ZIndex           = 5
+BtnAjustes.Parent           = BarraTitulo
+Instance.new("UICorner", BtnAjustes).CornerRadius = UDim.new(0, 6)
+
+-- Botón Cerrar
+local BtnCerrar = Instance.new("TextButton")
+BtnCerrar.Size              = UDim2.new(0, 30, 0, 30)
+BtnCerrar.Position          = UDim2.new(1, -34, 0.5, -15)
+BtnCerrar.BackgroundColor3  = CFG.ColRojo
+BtnCerrar.BackgroundTransparency = 0.25
+BtnCerrar.Text              = "✕"
+BtnCerrar.TextColor3        = Color3.fromRGB(255, 255, 255)
+BtnCerrar.TextSize          = 13
+BtnCerrar.Font              = Enum.Font.GothamBold
+BtnCerrar.ZIndex            = 5
+BtnCerrar.Parent            = BarraTitulo
+Instance.new("UICorner", BtnCerrar).CornerRadius = UDim.new(0, 6)
+
+-- ---------- BARRA DE ESTADO ----------
+local BarraEstado = Instance.new("Frame")
+BarraEstado.Size             = UDim2.new(1, -20, 0, 22)
+BarraEstado.Position         = UDim2.new(0, 10, 0, 48)
+BarraEstado.BackgroundTransparency = 1
+BarraEstado.ZIndex           = 2
+BarraEstado.Parent           = Marco
+
+local PuntoCon = Instance.new("Frame")
+PuntoCon.Size               = UDim2.new(0, 8, 0, 8)
+PuntoCon.Position           = UDim2.new(0, 0, 0.5, -4)
+PuntoCon.BackgroundColor3   = CFG.ColVerde
+PuntoCon.BorderSizePixel    = 0
+PuntoCon.ZIndex             = 3
+PuntoCon.Parent             = BarraEstado
+Instance.new("UICorner", PuntoCon).CornerRadius = UDim.new(1, 0)
+
+local LblEstado = Instance.new("TextLabel")
+LblEstado.Size              = UDim2.new(1, -16, 1, 0)
+LblEstado.Position          = UDim2.new(0, 16, 0, 0)
+LblEstado.BackgroundTransparency = 1
+LblEstado.Text              = "En línea  •  Presiona " .. CFG.ToggleKey .. " para abrir/cerrar"
+LblEstado.TextColor3        = CFG.ColSubTexto
+LblEstado.TextSize          = 10
+LblEstado.Font              = Enum.Font.Gotham
+LblEstado.TextXAlignment    = Enum.TextXAlignment.Left
+LblEstado.ZIndex            = 3
+LblEstado.Parent            = BarraEstado
+
+-- Divisor
+local Divisor = Instance.new("Frame")
+Divisor.Size                = UDim2.new(1, -20, 0, 1)
+Divisor.Position            = UDim2.new(0, 10, 0, 73)
+Divisor.BackgroundColor3    = Color3.fromRGB(35, 38, 65)
+Divisor.BorderSizePixel     = 0
+Divisor.Parent              = Marco
+
+-- ---------- SCROLL DEL CHAT ----------
+local ChatScroll = Instance.new("ScrollingFrame")
+ChatScroll.Name                = "ChatScroll"
+ChatScroll.Size                = UDim2.new(1, -14, 1, -140)
+ChatScroll.Position            = UDim2.new(0, 7, 0, 78)
+ChatScroll.BackgroundTransparency = 1
+ChatScroll.BorderSizePixel     = 0
+ChatScroll.ScrollBarThickness  = 3
+ChatScroll.ScrollBarImageColor3 = CFG.ColAccent
+ChatScroll.CanvasSize          = UDim2.new(0, 0, 0, 0)
+ChatScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ChatScroll.VerticalScrollBarPosition = Enum.VerticalScrollBarPosition.Right
+ChatScroll.Parent              = Marco
+
+local LayoutChat = Instance.new("UIListLayout", ChatScroll)
+LayoutChat.SortOrder       = Enum.SortOrder.LayoutOrder
+LayoutChat.Padding         = UDim.new(0, 5)
+
+local PaddingChat = Instance.new("UIPadding", ChatScroll)
+PaddingChat.PaddingLeft   = UDim.new(0, 3)
+PaddingChat.PaddingRight  = UDim.new(0, 3)
+PaddingChat.PaddingTop    = UDim.new(0, 5)
+PaddingChat.PaddingBottom = UDim.new(0, 5)
+
+-- ---------- ÁREA DE ENTRADA ----------
+local MarcoInput = Instance.new("Frame")
+MarcoInput.Size             = UDim2.new(1, -16, 0, 52)
+MarcoInput.Position         = UDim2.new(0, 8, 1, -60)
+MarcoInput.BackgroundColor3 = CFG.ColPanel
+MarcoInput.BorderSizePixel  = 0
+MarcoInput.ZIndex           = 2
+MarcoInput.Parent           = Marco
+Instance.new("UICorner", MarcoInput).CornerRadius = UDim.new(0, 10)
+
+local BordeInput = Instance.new("UIStroke", MarcoInput)
+BordeInput.Color     = Color3.fromRGB(45, 50, 85)
+BordeInput.Thickness = 1
+
+local CajaTexto = Instance.new("TextBox")
+CajaTexto.Size              = UDim2.new(1, -54, 1, -10)
+CajaTexto.Position          = UDim2.new(0, 10, 0, 5)
+CajaTexto.BackgroundTransparency = 1
+CajaTexto.Text              = ""
+CajaTexto.PlaceholderText   = "Escribe un mensaje..."
+CajaTexto.PlaceholderColor3 = Color3.fromRGB(70, 75, 115)
+CajaTexto.TextColor3        = CFG.ColTexto
+CajaTexto.TextSize          = 13
+CajaTexto.Font              = Enum.Font.Gotham
+CajaTexto.TextXAlignment    = Enum.TextXAlignment.Left
+CajaTexto.TextWrapped       = true
+CajaTexto.MultiLine         = false
+CajaTexto.ClearTextOnFocus  = false
+CajaTexto.ZIndex            = 3
+CajaTexto.Parent            = MarcoInput
+
+local BtnEnviar = Instance.new("TextButton")
+BtnEnviar.Size              = UDim2.new(0, 38, 0, 38)
+BtnEnviar.Position          = UDim2.new(1, -45, 0.5, -19)
+BtnEnviar.BackgroundColor3  = CFG.ColBotEnviar
+BtnEnviar.Text              = "➤"
+BtnEnviar.TextColor3        = Color3.fromRGB(255, 255, 255)
+BtnEnviar.TextSize          = 17
+BtnEnviar.Font              = Enum.Font.GothamBold
+BtnEnviar.ZIndex            = 4
+BtnEnviar.Parent            = MarcoInput
+Instance.new("UICorner", BtnEnviar).CornerRadius = UDim.new(0, 8)
+
+-- ---------- PANEL DE AJUSTES (overlay) ----------
+local PanelAjustes = Instance.new("Frame")
+PanelAjustes.Name               = "PanelAjustes"
+PanelAjustes.Size               = UDim2.new(1, 0, 1, 0)
+PanelAjustes.BackgroundColor3   = CFG.ColFondo
+PanelAjustes.BorderSizePixel    = 0
+PanelAjustes.Visible            = false
+PanelAjustes.ZIndex             = 10
+PanelAjustes.Parent             = Marco
+
+Instance.new("UICorner", PanelAjustes).CornerRadius = UDim.new(0, 12)
+
+local TituloAjustes = Instance.new("TextLabel")
+TituloAjustes.Size              = UDim2.new(1, -20, 0, 50)
+TituloAjustes.Position          = UDim2.new(0, 10, 0, 0)
+TituloAjustes.BackgroundTransparency = 1
+TituloAjustes.Text              = "⚙  Configuración"
+TituloAjustes.TextColor3        = Color3.fromRGB(255, 255, 255)
+TituloAjustes.TextSize          = 16
+TituloAjustes.Font              = Enum.Font.GothamBold
+TituloAjustes.TextXAlignment    = Enum.TextXAlignment.Left
+TituloAjustes.ZIndex            = 11
+TituloAjustes.Parent            = PanelAjustes
+
+-- Label "Tecla de apertura"
+local LblTecla = Instance.new("TextLabel")
+LblTecla.Size               = UDim2.new(1, -20, 0, 22)
+LblTecla.Position           = UDim2.new(0, 10, 0, 55)
+LblTecla.BackgroundTransparency = 1
+LblTecla.Text               = "Tecla para abrir / cerrar:"
+LblTecla.TextColor3         = CFG.ColSubTexto
+LblTecla.TextSize           = 12
+LblTecla.Font               = Enum.Font.Gotham
+LblTecla.TextXAlignment     = Enum.TextXAlignment.Left
+LblTecla.ZIndex             = 11
+LblTecla.Parent             = PanelAjustes
+
+local BtnTecla = Instance.new("TextButton")
+BtnTecla.Size               = UDim2.new(1, -20, 0, 40)
+BtnTecla.Position           = UDim2.new(0, 10, 0, 80)
+BtnTecla.BackgroundColor3   = CFG.ColPanel
+BtnTecla.Text               = "[ " .. CFG.ToggleKey .. " ]  (click para cambiar)"
+BtnTecla.TextColor3         = CFG.ColAccent
+BtnTecla.TextSize           = 13
+BtnTecla.Font               = Enum.Font.GothamBold
+BtnTecla.ZIndex             = 12
+BtnTecla.Parent             = PanelAjustes
+Instance.new("UICorner", BtnTecla).CornerRadius = UDim.new(0, 8)
+
+-- Hint cambio de tecla
+local LblHintTecla = Instance.new("TextLabel")
+LblHintTecla.Size               = UDim2.new(1, -20, 0, 18)
+LblHintTecla.Position           = UDim2.new(0, 10, 0, 124)
+LblHintTecla.BackgroundTransparency = 1
+LblHintTecla.Text               = ""
+LblHintTecla.TextColor3         = CFG.ColVerde
+LblHintTecla.TextSize           = 11
+LblHintTecla.Font               = Enum.Font.Gotham
+LblHintTecla.TextXAlignment     = Enum.TextXAlignment.Left
+LblHintTecla.ZIndex             = 12
+LblHintTecla.Parent             = PanelAjustes
+
+-- Separador en ajustes
+local SepAjust = Instance.new("Frame")
+SepAjust.Size               = UDim2.new(1, -20, 0, 1)
+SepAjust.Position           = UDim2.new(0, 10, 0, 148)
+SepAjust.BackgroundColor3   = Color3.fromRGB(35, 38, 65)
+SepAjust.BorderSizePixel    = 0
+SepAjust.ZIndex             = 11
+SepAjust.Parent             = PanelAjustes
+
+-- Botón limpiar chat visual
+local BtnLimpiar = Instance.new("TextButton")
+BtnLimpiar.Size             = UDim2.new(1, -20, 0, 40)
+BtnLimpiar.Position         = UDim2.new(0, 10, 0, 158)
+BtnLimpiar.BackgroundColor3 = Color3.fromRGB(130, 25, 25)
+BtnLimpiar.BackgroundTransparency = 0.2
+BtnLimpiar.Text             = "🗑  Limpiar chat visual"
+BtnLimpiar.TextColor3       = Color3.fromRGB(255, 220, 220)
+BtnLimpiar.TextSize         = 13
+BtnLimpiar.Font             = Enum.Font.GothamBold
+BtnLimpiar.ZIndex           = 12
+BtnLimpiar.Parent           = PanelAjustes
+Instance.new("UICorner", BtnLimpiar).CornerRadius = UDim.new(0, 8)
+
+-- Label info de memoria
+local LblMemoria = Instance.new("TextLabel")
+LblMemoria.Size             = UDim2.new(1, -20, 0, 80)
+LblMemoria.Position         = UDim2.new(0, 10, 0, 210)
+LblMemoria.BackgroundTransparency = 1
+LblMemoria.Text             = ""
+LblMemoria.TextColor3       = CFG.ColSubTexto
+LblMemoria.TextSize         = 11
+LblMemoria.Font             = Enum.Font.Gotham
+LblMemoria.TextXAlignment   = Enum.TextXAlignment.Left
+LblMemoria.TextYAlignment   = Enum.TextYAlignment.Top
+LblMemoria.TextWrapped      = true
+LblMemoria.ZIndex           = 11
+LblMemoria.Parent           = PanelAjustes
+
+-- Botón volver
+local BtnVolver = Instance.new("TextButton")
+BtnVolver.Size              = UDim2.new(1, -20, 0, 40)
+BtnVolver.Position          = UDim2.new(0, 10, 1, -52)
+BtnVolver.BackgroundColor3  = CFG.ColBarra
+BtnVolver.Text              = "← Volver al chat"
+BtnVolver.TextColor3        = Color3.fromRGB(255, 255, 255)
+BtnVolver.TextSize          = 13
+BtnVolver.Font              = Enum.Font.GothamBold
+BtnVolver.ZIndex            = 12
+BtnVolver.Parent            = PanelAjustes
+Instance.new("UICorner", BtnVolver).CornerRadius = UDim.new(0, 8)
+
+-- ═══════════════════════════════════════════════════
+--               LÓGICA DEL CHAT
+-- ═══════════════════════════════════════════════════
+local ordenMsg = 0
+
+local function crearBurbuja(texto, esUsuario, esSistema)
+    ordenMsg = ordenMsg + 1
+
+    local contenedor = Instance.new("Frame")
+    contenedor.Name             = "Msg_" .. ordenMsg
+    contenedor.Size             = UDim2.new(1, 0, 0, 0)
+    contenedor.AutomaticSize    = Enum.AutomaticSize.Y
+    contenedor.BackgroundTransparency = 1
+    contenedor.LayoutOrder      = ordenMsg
+    contenedor.Parent           = ChatScroll
+
+    local burbuja = Instance.new("TextLabel")
+    burbuja.AutomaticSize   = Enum.AutomaticSize.Y
+    burbuja.TextWrapped     = true
+    burbuja.RichText        = true
+    burbuja.Text            = texto
+    burbuja.Font            = Enum.Font.Gotham
+    burbuja.TextSize        = 12
+    burbuja.BorderSizePixel = 0
+
+    local padding = Instance.new("UIPadding")
+    padding.PaddingLeft   = UDim.new(0, 9)
+    padding.PaddingRight  = UDim.new(0, 9)
+    padding.PaddingTop    = UDim.new(0, 7)
+    padding.PaddingBottom = UDim.new(0, 7)
+
+    if esSistema then
+        burbuja.Size              = UDim2.new(1, 0, 0, 0)
+        burbuja.BackgroundColor3  = Color3.fromRGB(28, 28, 48)
+        burbuja.TextColor3        = CFG.ColSubTexto
+        burbuja.TextXAlignment    = Enum.TextXAlignment.Center
+        burbuja.TextSize          = 11
+    elseif esUsuario then
+        burbuja.Size              = UDim2.new(0, 0, 0, 0)
+        burbuja.AutomaticSize     = Enum.AutomaticSize.XY
+        burbuja.AnchorPoint       = Vector2.new(1, 0)
+        burbuja.Position          = UDim2.new(1, 0, 0, 0)
+        burbuja.BackgroundColor3  = CFG.ColBurbUser
+        burbuja.TextColor3        = Color3.fromRGB(255, 255, 255)
+        burbuja.TextXAlignment    = Enum.TextXAlignment.Left
+    else
+        burbuja.Size              = UDim2.new(0.88, 0, 0, 0)
+        burbuja.BackgroundColor3  = CFG.ColBurbAI
+        burbuja.TextColor3        = CFG.ColTexto
+        burbuja.TextXAlignment    = Enum.TextXAlignment.Left
+    end
+
+    padding.Parent = burbuja
+    Instance.new("UICorner", burbuja).CornerRadius = UDim.new(0, 9)
+    burbuja.Parent = contenedor
+
+    -- Scroll automático hacia abajo
+    task.defer(function()
+        ChatScroll.CanvasPosition = Vector2.new(0, math.huge)
+    end)
+
+    return contenedor
+end
+
+local escribiendo = false
+local indEscribiendo = nil
+
+local function mostrarEscribiendo()
+    if escribiendo then return end
+    escribiendo = true
+    indEscribiendo = crearBurbuja("Bluesito está escribiendo...", false, true)
+end
+
+local function enviarMensaje(texto)
+    texto = texto:match("^%s*(.-)%s*$")
+    if texto == "" then return end
+
+    CajaTexto.Text = ""
+
+    -- Burbuja del usuario
+    crearBurbuja(texto, true, false)
+
+    -- Registrar en historial
+    Memoria.totalMsgs = Memoria.totalMsgs + 1
+    table.insert(Memoria.historial, {
+        role      = "user",
+        content   = texto,
+        ts        = os.time()
+    })
+
+    -- Simular escritura
+    mostrarEscribiendo()
+
+    -- Calcular delay realista
+    local delay = CFG.ThinkDelay.min + math.random() * (CFG.ThinkDelay.max - CFG.ThinkDelay.min)
+
+    task.delay(delay, function()
+        -- Quitar indicador
+        if indEscribiendo then
+            indEscribiendo:Destroy()
+            indEscribiendo = nil
+        end
+        escribiendo = false
+
+        -- Obtener respuesta de la IA
+        local respuesta = IA.responder(texto)
+
+        -- Burbuja de la IA
+        crearBurbuja("🤖  " .. respuesta, false, false)
+
+        -- Registrar respuesta
+        Memoria.totalMsgs = Memoria.totalMsgs + 1
+        table.insert(Memoria.historial, {
+            role    = "assistant",
+            content = respuesta,
+            ts      = os.time()
+        })
+
+        -- Guardar en workspace
+        guardarMemoria()
+    end)
+end
+
+-- ═══════════════════════════════════════════════════
+--               DRAG (ARRASTRAR GUI)
+-- ═══════════════════════════════════════════════════
+local arrastrado   = false
+local inicioArrastr = nil
+local posInicial    = nil
+
+BarraTitulo.InputBegan:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.MouseButton1 or
+       inp.UserInputType == Enum.UserInputType.Touch then
+        arrastrado   = true
+        inicioArrastr = inp.Position
+        posInicial    = Marco.Position
+    end
+end)
+
+BarraTitulo.InputEnded:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.MouseButton1 or
+       inp.UserInputType == Enum.UserInputType.Touch then
+        arrastrado = false
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(inp)
+    if arrastrado and (inp.UserInputType == Enum.UserInputType.MouseMovement or
+                       inp.UserInputType == Enum.UserInputType.Touch) then
+        local delta = inp.Position - inicioArrastr
+        Marco.Position = UDim2.new(
+            posInicial.X.Scale,
+            posInicial.X.Offset + delta.X,
+            posInicial.Y.Scale,
+            posInicial.Y.Offset + delta.Y
+        )
+    end
+end)
+
+-- ═══════════════════════════════════════════════════
+--         TOGGLE / APERTURA DEL GUI
+-- ═══════════════════════════════════════════════════
+local guiAbierto     = false
+local historialCargado = false   -- para no duplicar mensajes
+
+local function abrirGUI()
+    if guiAbierto then return end
+    guiAbierto  = true
+    Marco.Visible = true
+
+    -- Animación de entrada
+    Marco.Size     = UDim2.new(0, 280, 0, 10)
+    Marco.Position = UDim2.new(1, -298, 0.5, -218)
+    TweenService:Create(Marco, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        Size     = UDim2.new(0, 290, 0, 435),
+        Position = UDim2.new(1, -308, 0.5, -218),
+    }):Play()
+
+    -- Cargar historial visual una sola vez
+    if not historialCargado then
+        historialCargado = true
+        if #Memoria.historial == 0 then
+            crearBurbuja("¡Hola! Soy Bluesito 🤖\n¡Escríbeme algo para empezar! Puedo hacer matemáticas, responder preguntas y mucho más.", false, false)
+        else
+            local total = #Memoria.historial
+            local inicio = math.max(1, total - 14)  -- mostrar últimos 15 mensajes
+            crearBurbuja(string.format("— Mostrando los últimos %d mensajes de %d en total —", math.min(15, total), total), false, true)
+            for i = inicio, total do
+                local msg = Memoria.historial[i]
+                if msg.role == "user" then
+                    crearBurbuja(msg.content, true, false)
+                else
+                    crearBurbuja("🤖  " .. msg.content, false, false)
+                end
+            end
+        end
+    end
+end
+
+local function cerrarGUI()
+    if not guiAbierto then return end
+    guiAbierto = false
+
+    TweenService:Create(Marco, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+        Size     = UDim2.new(0, 290, 0, 10),
+        Position = UDim2.new(1, -308, 0.5, -5),
+    }):Play()
+
+    task.delay(0.22, function()
+        Marco.Visible  = false
+        Marco.Size     = UDim2.new(0, 290, 0, 435)
+        Marco.Position = UDim2.new(1, -308, 0.5, -218)
+    end)
+end
+
+local function toggleGUI()
+    if guiAbierto then cerrarGUI() else abrirGUI() end
+end
+
+-- ═══════════════════════════════════════════════════
+--           KEYBIND / CAMBIO DE TECLA
+-- ═══════════════════════════════════════════════════
+local escuchandoTecla = false
+
+local function actualizarLblEstado()
+    LblEstado.Text = "En línea  •  Tecla: " .. CFG.ToggleKey
+end
+
+UserInputService.InputBegan:Connect(function(inp, procesado)
+    -- No bloquear si está enfocado en textbox
+    if inp.UserInputType ~= Enum.UserInputType.Keyboard then return end
+
+    -- Modo escucha de nueva tecla
+    if escuchandoTecla then
+        local nombre = inp.KeyCode.Name
+        if nombre and nombre ~= "Unknown" then
+            if inp.KeyCode == Enum.KeyCode.Escape then
+                -- Cancelar
+                escuchandoTecla = false
+                BtnTecla.Text        = "[ " .. CFG.ToggleKey .. " ]  (click para cambiar)"
+                BtnTecla.BackgroundColor3 = CFG.ColPanel
+                LblHintTecla.Text    = "Cancelado."
+                LblHintTecla.TextColor3 = CFG.ColRojo
+                task.delay(1.5, function() LblHintTecla.Text = "" end)
+            else
+                CFG.ToggleKey        = nombre
+                escuchandoTecla      = false
+                BtnTecla.Text        = "[ " .. nombre .. " ]  (click para cambiar)"
+                BtnTecla.BackgroundColor3 = CFG.ColPanel
+                LblHintTecla.Text    = "✅ Tecla cambiada a: " .. nombre
+                LblHintTecla.TextColor3 = CFG.ColVerde
+                task.delay(2, function() LblHintTecla.Text = "" end)
+                actualizarLblEstado()
+            end
+        end
+        return
+    end
+
+    if procesado then return end
+
+    -- Tecla toggle
+    if inp.KeyCode.Name == CFG.ToggleKey then
+        toggleGUI()
+    end
+end)
+
+-- ═══════════════════════════════════════════════════
+--            EVENTOS DE BOTONES
+-- ═══════════════════════════════════════════════════
+
+BtnCerrar.MouseButton1Click:Connect(cerrarGUI)
+
+BtnEnviar.MouseButton1Click:Connect(function()
+    enviarMensaje(CajaTexto.Text)
+end)
+
+CajaTexto.FocusLost:Connect(function(enterPresionado)
+    if enterPresionado then
+        enviarMensaje(CajaTexto.Text)
+    end
+end)
+
+BtnAjustes.MouseButton1Click:Connect(function()
+    PanelAjustes.Visible = true
+    -- Actualizar info de memoria
+    local cantHechos = 0
+    for _ in pairs(Memoria.hechos) do cantHechos = cantHechos + 1 end
+    LblMemoria.Text = string.format(
+        "📊 Estadísticas de Bluesito:\n• Mensajes totales: %d\n• Sesiones registradas: %d\n• Datos aprendidos de ti: %d\n• Historial guardado: %d msgs\n\nLa memoria se guarda en\nWorkspace > __BluesitoBrain__",
+        Memoria.totalMsgs,
+        Memoria.sesiones,
+        cantHechos,
+        #Memoria.historial
+    )
+end)
+
+BtnVolver.MouseButton1Click:Connect(function()
+    PanelAjustes.Visible = false
+end)
+
+BtnTecla.MouseButton1Click:Connect(function()
+    escuchandoTecla = true
+    BtnTecla.Text        = "⌨ Presiona cualquier tecla..."
+    BtnTecla.BackgroundColor3 = Color3.fromRGB(50, 50, 10)
+    LblHintTecla.Text    = "ESC = cancelar"
+    LblHintTecla.TextColor3 = CFG.ColSubTexto
+end)
+
+BtnLimpiar.MouseButton1Click:Connect(function()
+    -- Limpiar solo la vista, no la memoria
+    for _, hijo in ipairs(ChatScroll:GetChildren()) do
+        if hijo:IsA("Frame") then hijo:Destroy() end
+    end
+    ordenMsg = 0
+    historialCargado = true
+    crearBurbuja("Chat visual limpiado. La memoria de Bluesito sigue intacta 🧠", false, true)
+    PanelAjustes.Visible = false
+end)
+
+-- ═══════════════════════════════════════════════════
+--       NOTIFICACIÓN DE INICIO (toast)
+-- ═══════════════════════════════════════════════════
+local function mostrarNotif(msg, color)
+    local ngui = Instance.new("ScreenGui")
+    ngui.Name          = "BluesNotif_" .. tostring(math.random(99999))
+    ngui.ResetOnSpawn  = false
+    ngui.DisplayOrder  = 1000
+    ngui.Parent        = PlayerGui
+
+    local nf = Instance.new("Frame")
+    nf.Size             = UDim2.new(0, 240, 0, 46)
+    nf.Position         = UDim2.new(0.5, -120, 0, -56)
+    nf.BackgroundColor3 = color or CFG.ColBarra
+    nf.BorderSizePixel  = 0
+    nf.Parent           = ngui
+    Instance.new("UICorner", nf).CornerRadius = UDim.new(0, 10)
+
+    local nl = Instance.new("TextLabel")
+    nl.Size             = UDim2.new(1, -16, 1, 0)
+    nl.Position         = UDim2.new(0, 8, 0, 0)
+    nl.BackgroundTransparency = 1
+    nl.Text             = msg
+    nl.TextColor3       = Color3.fromRGB(255, 255, 255)
+    nl.TextSize         = 13
+    nl.Font             = Enum.Font.GothamBold
+    nl.TextWrapped      = true
+    nl.Parent           = nf
+
+    TweenService:Create(nf, TweenInfo.new(0.35, Enum.EasingStyle.Back), {
+        Position = UDim2.new(0.5, -120, 0, 10)
+    }):Play()
+
+    task.delay(3, function()
+        TweenService:Create(nf, TweenInfo.new(0.25, Enum.EasingStyle.Quad), {
+            Position = UDim2.new(0.5, -120, 0, -56)
+        }):Play()
+        task.delay(0.3, function() ngui:Destroy() end)
+    end)
+end
+
+-- ═══════════════════════════════════════════════════
+--               INICIALIZACIÓN
+-- ═══════════════════════════════════════════════════
+
+-- 1. Cargar datos guardados
+cargarMemoria()
+
+-- 2. Incrementar contador de sesiones
+Memoria.sesiones = Memoria.sesiones + 1
+guardarMemoria()
+
+-- 3. Actualizar label de estado
+actualizarLblEstado()
+
+-- 4. Notificación de carga exitosa
+local msgCarga = string.format(
+    "🤖 Bluesito AI cargado!  Presiona %s para abrir",
+    CFG.ToggleKey
+)
+mostrarNotif(msgCarga, CFG.ColBarra)
+
+-- 5. Log en consola del executor
+print(string.rep("═", 50))
+print("  🤖 BLUESITO AI  v" .. CFG.Version .. "  — Cargado correctamente")
+print("  ▸ Tecla de apertura: " .. CFG.ToggleKey)
+print("  ▸ Sesiones anteriores: " .. (Memoria.sesiones - 1))
+print("  ▸ Mensajes en memoria: " .. #Memoria.historial)
+print("  ▸ Datos aprendidos: " .. (function()
+    local n = 0; for _ in pairs(Memoria.hechos) do n = n + 1 end; return n
+end)())
+print("  ▸ Memoria en: workspace.__BluesitoBrain__")
+print(string.rep("═", 50))
+
+-- ═══════════════════════════════════════════════════
+--  FIN DEL SCRIPT — Todo cargado y funcionando 🚀
+-- ═══════════════════════════════════════════════════
